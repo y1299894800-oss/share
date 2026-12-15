@@ -23,6 +23,11 @@
 - [11. 口径演进、已知局限与坑](#11-口径演进已知局限与坑)
 - [12. 关键文件索引](#12-关键文件索引)
 - [13. 接手 AI 的检查清单](#13-接手-ai-的检查清单)
+- [附录 C：字段契约全表（自包含）](#附录-c字段契约全表自包含)
+- [附录 D：42 个检查项逐项计算口径](#附录-d42-个检查项逐项计算口径)
+- [附录 E：评分实现、完整算例与归因](#附录-e评分实现完整算例与归因)
+- [附录 F：23 个主选 case、5 场景、注入配额与驱动协议](#附录-f23-个主选-case5-场景注入配额与驱动协议)
+- [附录 G：报告 JSON 字段字典与消费指南](#附录-g报告-json-字段字典与消费指南)
 
 ---
 
@@ -1375,4 +1380,1091 @@ python3 -m pytest benchmark25/tests -q
 
 ---
 
-*本文档只描述当前代码与真实 run 证据；未经验证的推断均已标注。若代码与文档冲突，以 `registry.py` / `config.json` / `score.py` 为准。*
+# 附录 C：字段契约全表（自包含）
+
+> 本附录把 `artifact_contracts.md` 里**评测会读到的字段**抄进本文。读不到项目文件的 AI 只看这一节也能判断「一个产物合不合格」。字段名大小写、枚举值均与代码一致。
+
+## C.1 `specs/requirement.json` 顶层字段
+
+| 字段 | 必填 | 类型 / 枚举 | 含义与评测关系 |
+|---|---|---|---|
+| `project` | 是 | 非空串 | 项目名。评测基本不读。 |
+| `version` | 是 | `^v\d+$` | 方案代际。`c_spec_contract` 校验形态。 |
+| `status` | 是 | `collecting` / `frozen` / `confirmed` | 生命周期。下游只消费 `frozen`/`confirmed`；P4 封板为 `confirmed`。 |
+| `answer_shape` | 是 | 对象（见 C.2） | 七个答案形态轴。`c_shape_axes`/`c_shape_match` 直接比。 |
+| `plan` | 建议 | 对象（见 C.3.1） | 可执行算子链。`c_plan_bindings`/`c_plan_roles`/`c_threshold_logic` 读它。 |
+| `capabilities` | 否 | 数组 | 叙述层（legacy），不驱动下游。 |
+| `labels` | 是 | 非空数组（见 C.3.2） | 标签/属性槽位。`c_label_f1`、`c_output_schema`、`c_spec_contract`、`c_evidence_chain` 读。 |
+| `logic` | 否 | `{rules:[...]}` | 可求值业务规则。`c_gate_logic`/`c_threshold_logic`/`c_branch_distribution` 读。 |
+| `sufficiency` | 否 | 对象 | 每类最少图数/否决覆盖率/负样本目标，只上报不拦截。 |
+| `evidence` | 否 | 对象（见 C.3.5） | `scope=subset` 的证据链配置。`c_evidence_chain` 读 `slot`/`reference_values`。 |
+| `judgment_target` | region 必填 | 字符串 | 判题对象一句话。 |
+| `partitions` | 否 | 数组 | L0 元数据分区（业态/机位/时段）。`applied_at=deployment` 时推理侧已知。 |
+| `relations` | 否 | 数组 | 对象间关系定义，仅实例级且 `answer_shape.relations=true`。E7R 诊断读。 |
+| `output_format` | 是 | 固定 `jsonl_sft` | `c_spec_contract` 校验。 |
+| `qa` | 是 | 对象（见 C.3.4） | SFT 问答模板。`c_output_schema`/`c_spec_vs_export`/`c_branch_distribution` 读。 |
+| `labeling_strategy` | 是 | `{primary, config}` | `primary ∈ human_only/agent_in_loop/rule_cv/external_vlm`；`config.class_map`/`attr_map`/`source_format`/`source_root`。 |
+| `synthesis_rules` | 否 | 对象 | `augmentations`/`negative_ratio`/`negative_policy`。 |
+| `qa_rules` | 否 | 对象 | `confidence_threshold`。 |
+| `split` | **禁止** | — | 旧字段。出现即 `c_spec_contract` 记一条错误（agent 不做划分）。 |
+
+## C.2 `answer_shape` 七轴
+
+| 轴 | 取值 | 含义 | `c_shape_axes` 权重 |
+|---|---|---|---|
+| `granularity` | `instance` / `image` / `region` | 答案粒度：逐实例框 / 整图结论 / 给定区域判题 | 0.34（最高） |
+| `attributes` | `none` / `closed` / `open` / `mixed` | 是否编码属性；closed=每槽有 `values`，open=无 `values`，mixed=普通类别+属性槽并存 | 0.18 |
+| `scope` | `all` / `subset` | 全量输出 / 只输出命中判据的子集（subset 必有证据链） | 0.18 |
+| `relations` | 布尔 | 是否输出对象间关系（仅实例级） | 0.10 |
+| `regions` | `none` / `optional` / `required` | 要不要标证据区域（与粒度解耦） | 0.10 |
+| `evidence_regions` | 布尔 | analysis 是否内联 `{{region:名}}` | 0.10 |
+| `custom_qa` | 布尔 | qa 是否由 P1d–P1f 逐槽收集 | 不参与轴打分 |
+
+**轴组合 → 答案形态（契约强制）**：
+
+| granularity | attributes | scope | 答案里出现什么 | 标注时必须标什么 |
+|---|---|---|---|---|
+| image | none | — | 整图类别（无坐标） | 每图一个图级结论 |
+| region | none | — | 区域 A/B/C 判定 | 每个判题对象一个区域判定 |
+| instance | none | all | 全量实例 bbox，按类别分字段 | 全部实例逐框 |
+| instance | closed/mixed | all | 每实体一个折叠坐标字段 + 分析句盘全量 | 全部实例 + 每框每个属性槽 |
+| instance | none | subset | 命中子集的 bbox + `{{refs}}` 证据链 | **全部同类实例逐框 + 每框填证据槽取值**（不是只标异常） |
+| instance | closed/mixed | subset | 命中子集折叠字段 + 分析句盘全量 | 全部实例 + 每框属性 + 每框证据槽 |
+| instance | open | 任意 | 每实体一个坐标字段 + 分析句写取值原文 | 全部实例 + 每框属性原文 |
+
+> 易错点：`scope=subset` 只让「答案坐标」变窄，**不让标注量变窄**；正常参考件必须逐实例框出，否则 `{{refs}}` 只能渲染「未识别到完好的对照实例」。这是 `c_evidence_chain` 要抓的。
+
+## C.3 `plan` / `labels` / `logic` / `qa` / `evidence`
+
+### C.3.1 `plan`
+
+```json
+{
+  "goal": "训练后模型能做什么（一句话）",
+  "ops_version": 1,
+  "entry": "S0",
+  "ops_ext": [{"op":"自定义算子","semantics":"...","params":{"required":[],"optional":[]},
+               "emit_kind":"boxes|regions|values|number|boolean|label|verdict","binding":"instance_box|null"}],
+  "steps": [{"id":"S0","op":"instance_detect","params":{},"emit":"gaps",
+             "binding":{"kind":"instance_box","label":"<目标名>"},
+             "next":[{"when":"...","goto":"S1"}]}],
+  "outputs": {"gaps":"<答案字段名>"},
+  "free_output_fields": ["分析"]
+}
+```
+
+- 内置算子（能力目录只有 6 个 + 终端）：`image_classify`、`region_locate`、`instance_detect`、`slot_read`、`relation_read`、`threshold`，以及 `aggregate_verdict`。
+- `binding.kind` 只能是 `image_label` / `region_box` / `instance_box` / `slot_value`，或 `null`（纯计算）。
+- **三条硬纪律**：① `region_locate` 与 `instance_detect` 分两步；② `slot_value ⇒ attributes≠none`；③ 阈值必须是 `threshold` 且挂可求值 `logic.rules`；数实例用 `count_*`，读属性用 `attr_in`/`attr_not_in`。
+
+### C.3.2 `labels[]`
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `entity` | 属性槽位时必填 | 实体/类别名，落 CBO `PropertyPageDescript`。`attributes=none` 可省，退回 `name`。 |
+| `name` | 是 | 属性槽位名（落 `TagDescript`）；`attributes=none` 时兼作类别名。同 spec 内不得重复，不得与任何 `entity` 同名。 |
+| `role` | 否 | `target` / `gate` / `context`，缺省 `target`。`reference` 已废弃（由 `evidence.reference_values` 派生）。 |
+| `definition` | 是 | 一句话中文释义。`c_spec_contract` 要求非空。 |
+| `boundary_rule` | 是 | 多大算目标、遮挡/模糊/边缘怎么处理。`c_spec_contract` 要求非空。 |
+| `lookalikes` | 否 | `[{name, handling: context|excluded, label?, why?}]`，易混物。 |
+| `example_images` | 是 | 本会话 `input/images/` 或 `input/references/` 里真实存在的文件名。`c_spec_contract` 要求非空。 |
+| `values` | 属性槽位可选 | 闭集槽位取值；书写顺序即答案编码位序。缺省=开集。 |
+
+- **实体 + 多槽位**：同一实体写多行、`entity` 相同、`name` 不同；每行是一个槽位概念。`'<实体>-<取值>'` 绝不能拼进 `name`。
+- **`role=gate`**：否决实体，必须被 `logic.rules` 引用，且必须画框（`instance_box` + `role=gate`）。
+
+### C.3.3 `logic.rules[]`
+
+```json
+{"id":"R1","when":[{"kind":"exists_gate","label":"<否决实体名>"}],
+ "then":{"verdict":"<结论>","reason":"..."}}
+```
+
+- `kind` 枚举：`exists` / `not_exists` / `exists_gate` / `absent_gate` / `count_gte` / `count_lte` / `attr_in` / `attr_not_in`。
+- 必带 `label`（∈ labels）；`count_*` 必带整数 `n`；`attr_*` 必带 `slot` 与非空 `values`。
+- `when` 内是 AND；求值唯一实现 `qa_render.eval_rule_clause`。
+
+### C.3.4 `qa`
+
+```json
+{
+  "role": "场景化职能身份",
+  "scene": "场景描述",
+  "task_statement": "任务陈述",
+  "workflow": [{"step":"1","desc":"..."}],
+  "evidence_rules": ["证据判据"],
+  "certainty_policy": "omit | include",
+  "output_fields": [{"name":"字段名","type":"text|boolean|number|enum|bbox_string",
+                     "format":"...","empty":"[[]]","values":[],
+                     "desc":"...","from":{"entity":"...","slot":"...","value":"..."}}],
+  "coord_format": "xyxy_semicolon",
+  "decision_branches": [{"id":"b1","label":"...","condition":"...","router":"no_instances",
+                         "output":{"字段":"__ALL_BOXES__"},"answer_samples":["{...}"]}],
+  "output_example": "可选",
+  "prompt_variants": ["备选问法"]
+}
+```
+
+- `output_fields[].type`：`text` / `boolean` / `number` / `enum` / `bbox_string`。
+- `coord_format` 固定 `xyxy_semicolon`：单框 `[[x1,y1,x2,y2]]`，同类多框 `[[x1,y1,x2,y2;x3,y3,x4,y4]]`。
+- `router` 只有 5 种：`no_instances` / `exists:<标签>` / `not_exists:<标签>` / `verdict:<yes|no|uncertain>` / `fallback`（必须居末）。
+- `answer_samples` 每条必须是合法 JSON 模板；替换占位符后 `json.loads` 键集必须等于 output_fields 名称集。
+- `output_fields[].from = {entity, slot, value}` 是折叠字段：只输出该实体该槽位取该值的实例坐标。
+
+### C.3.5 `evidence`
+
+- `scope=subset` 时必填：`slot`（∈ 某个 `labels[].name`）、`target_values`（非空）、`reference_values`（非空），两组互斥。
+- `criterion` 可选，人话判据。
+- `regions` 可选：`[{name, definition, label?}]`，区域名需与 `answer_shape.regions` 声明一致。
+- **`scope=subset` 只约束答案坐标字段，不约束标注范围**。
+
+## C.4 CBO 标注 JSON（`input/annotations-raw/*.json`）
+
+| 路径 | 含义 |
+|---|---|
+| `calibInfo.VideoChannels[0].MediaInfo.FilePath` | 对应图片文件名（与 JSON 同 stem） |
+| `calibInfo.VideoChannels[0].MediaInfo.FrameWidth` / `FrameHeight` | 原图宽高（像素） |
+| `...VideoInfo.mapFrameInfos[0].value.mapTargets[]` | 本图全部目标；数组下标（0 起）即框下标（关系引用它） |
+| `mapTargets[].value.Vertex[]` | 4 顶点，归一化 0~1，顺序 左上→右上→右下→左下；取外接矩形 |
+| `mapTargets[].value.PropertyPages[0].PropertyPageDescript` | 类别显示名（中文） |
+| `mapTargets[].value.PropertyPages[0].TagGroups[]` | 标签组：`TagGroupName=property`、`TagGroupDescript=属性`（组名不是属性名） |
+| `...TagGroups[].Tags[]` | 属性项：`TagDescript`=槽位名；`SubTags[]`=取值 |
+| `...Tags[].SubTags[]` | 取值：`SubTagDescript`=取值原文 |
+| 顶层 `RelationShips[]` | `[{s,p,o}]`，s/o 是 `mapTargets` 下标，p 是 predicate |
+
+**坐标换算**：`x=min(fX)·W`、`y=min(fY)·H`、`w=(max(fX)−min(fX))·W`、`h=(max(fY)−min(fY))·H`，取整像素 `[x,y,w,h]`。
+
+**图级任务**（image/region）：每图一个同名 `.json`，`{"label":"<类别>","confidence":0~1}` 或 `{"verdict":"yes|no|uncertain","reason":"...","confidence":...}`；可附 `"regions":{"<区域名>":[x,y,w,h]}`。
+
+**无目标图**：`mapTargets` 为空数组（或空 JSON）。
+
+## C.5 统一中间格式 `runs/run-NNN/annotations.jsonl`
+
+每行一张图：
+
+```json
+{"image":"IMG_001.jpg","width":1024,"height":768,
+ "annotations":[{"label":"<类别>","bbox":[120,88,64,40],"confidence":0.87,
+                 "source":"rule_cv","role":"target","attributes":{"<槽位>":"<取值>"}}],
+ "relations":[{"s":0,"o":1,"p":"<谓词>","confidence":0.9,"source":"human"}],
+ "negative":false,"transform":"none",
+ "meta":{"backend":"rule_cv","seed":42,"spec_version":"v1",
+         "answer_shape":{"granularity":"instance","attributes":"none","scope":"all"}}}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `image` | 图片名（下游按 stem 对齐） |
+| `width` / `height` | 原图尺寸（用于 0~1 bbox 换算） |
+| `annotations[]` | 实例框；`bbox=[x,y,w,h]` 像素 |
+| `annotations[].label` | 类别引用名（`labels[].entity`，无 entity 时 `name`） |
+| `annotations[].role` | `target` / `reference` / `gate` / `context`，缺省 `target` |
+| `annotations[].attributes` | 槽位名→取值 |
+| `relations[]` | 可选；仅实例级且 `answer_shape.relations=true`；`s`/`o` 是本图 annotations 下标，`p` ∈ spec.relations |
+| `negative` | 负样本=true，无 annotations |
+| `image_level` | 图级任务替代 `annotations`：image `{"label":...}`，region `{"verdict":...,"target_bbox":[...]}`；实例级任务里也可作为图级属性与实例框共存 |
+
+**role 语义**：`target` 参与答案坐标/计数/分支路由；`reference` 只经 `{{refs}}` 进 analysis；`gate` 是否决实体；`context` 是上下文/区域/干扰物，不进坐标与计数。唯一例外：`{{盘点:标签}}` 盘全部角色。
+
+## C.6 多模态 SFT 导出（`export/`）
+
+```json
+{
+  "messages": [
+    {"role":"user","content":"<image>\n<render_prompt(qa)>"},
+    {"role":"assistant","content":"{\"analysis\":\"...\",\"<字段>\":\"[[x1,y1,x2,y2]]\"}"}
+  ],
+  "images": ["<原图绝对路径>"]
+}
+```
+
+- `export/train.json` / `export/test.json`：**每份一个 JSON 数组**（不是 jsonl）。判不出划分时全部写 `train.json`。
+- assistant 必须是**合法 JSON**，键集 = `spec.qa.output_fields` 名称集。
+- 负样本同格式，坐标字段输出无目标形态（如 `"[[]]"`）。
+- `images` 写源目录原图绝对路径；仅增广图复制进 `export/images/`。
+- 不含 `objects` / `id` / `conversations`。
+- `export/README.md`：prompt/response 说明 + 数据分布 + 分支统计 + 样本量。
+- `export/supplement.json`：可选补标清单。
+
+## C.7 质检产物（`qa/`）
+
+| 文件 | 关键字段 |
+|---|---|
+| `qa/qa-report.json` | `images_total`、`images_flagged`、`flagged[]`、`positive_count`、`negative_count`、`negative_ratio`、`label_distribution`、`branch_distribution`、`check_info`、`noted`，以及覆盖率节 `evidence_refs_coverage` / `region_coverage` / `counterfactual_pairs` / `sufficiency` |
+| `qa/qa-report.md` | 五节：一 规则质检、二 视觉统计、三 已确认补标、四 需二次确认图片、五 规则拦截图片；快速模式只含一、五 |
+| `qa/qa-shards/index.json` | `sampling.{strategy,total,judged,ratio,seed,strata,forced}`、`images_total`、`images_judged`、`coverage_ratio`、`shards[]` |
+| `qa/qa-shards/shard-XXX.findings.json` | `{items:[{image, issues:[{type,label,bbox,confidence,slot?,current?,expected?,shard?}]}]}` |
+| `qa/qa-shards/findings-summary.json` | 与 supplement 同结构，`collect` 产出的归档 |
+| `qa/reviews.json` | `{"<图名>":"<复核文字>"}` |
+| `qa/overlay/<图名>.overlay.jpg` | 叠加现有标注框的判读图 |
+
+**findings issue type 只有 4 类**：`missing` / `extra` / `wrong_label` / `state_mismatch`。每条必带 `confidence`（0~1）与 `bbox`（原图像素）；无有效 bbox 由 `collect` 降级到 `tentative`。
+
+**`supplement.json`**：
+
+```json
+{"generated_at":"...","spec_version":"vN",
+ "answer_shape":{"granularity":"instance","attributes":"none","scope":"subset"},
+ "summary":{"images_total":120,"images_judged":80,"coverage_ratio":0.66,
+            "images_with_issues":5,"issues_total":5,
+            "by_type":{"missing":2,"extra":1,"state_mismatch":2},
+            "confidence_threshold":0.75,"tentative_images":3,"tentative_total":4},
+ "items":[{"image":"IMG_0007.jpg","issues":[{"type":"missing","label":"pipe_clamp",
+           "bbox":[120,88,64,40],"confidence":0.88,"note":"...","source":"visual","shard":"shard-002"}]}],
+ "tentative":[]}
+```
+
+## C.8 `trace.json` 结构
+
+driver `buildTrajectoryEvents(allEvents, rootId)` 产出：
+
+```json
+{
+  "events": {
+    "sessions": [{"alias":"root","sessionId":"...","role":"root"},
+                 {"alias":"subagent-1","sessionId":"...","role":"subagent"}],
+    "records": [
+      {"k":"tool","s":"root","seq":1,"time":0,"turn":1,"step":1,"callId":"...",
+       "name":"read_image","args":"...","args_struct":null,
+       "done":true,"isError":false,"error":null,"result":"...","endTime":123},
+      {"k":"assistant","s":"root","seq":2,"time":0,"turn":1,"text":"...",
+       "usage":{"in":1000,"out":200,"cacheRead":0,"cacheWrite":0,"reasoning":0}},
+      {"k":"stage","s":"root","seq":3,"time":0,"turn":1,"stage":"P1","state":"in_progress"},
+      {"k":"gate","s":"root","seq":4,"time":0,"turn":1,"gateId":"...","purpose":"...","expects":"...","prompt":"...","files":[]},
+      {"k":"confirm","s":"root","seq":5,"time":0,"turn":1,"confirmId":"...","summary":"...","ambiguities":2},
+      {"k":"presented","s":"root","seq":6,"time":0,"files":["..."]},
+      {"k":"preset","s":"root","seq":7,"time":0,"preset":"annotation-agent"},
+      {"k":"user","s":"root","seq":8,"time":0,"text":"[需求] ...","sourceKind":"case_prompt"},
+      {"k":"catalog","s":"root","seq":9,"time":0,"childId":"...","mode":"spawn","label":"auto_annotate"},
+      {"k":"turn_end","s":"root","seq":10,"time":0,"turn":1,"reason":"completed"}
+    ],
+    "root_turn_ends": [{"seq":10,"reason":"completed"}],
+    "stage_marks": [{"seq":3,"time":0,"stage":"P1","state":"in_progress"}]
+  },
+  "stages": {"marks":[],"phases":{},"current":"P4","explicit":true},
+  "turns": [{"turn":1,"userSource":"case_prompt","wait":{},"assistant_tail":"...",
+             "timedOut":false,"resumeReason":null,"turn_ms":12345}],
+  "verdicts": [{"verdict":"reject","time":123,"source":"...","note":"..."}],
+  "files": [{"path":"..."}],
+  "images_immutable": true,
+  "images_missing_after": [],
+  "timing": {"total_ms":123,"first_token_ms":456},
+  "budget": {"exceeded":false,"case_token_budget":3000000,"turn_output_budget":16000},
+  "finish_reason": "completed",
+  "timeout_kind": null,
+  "turn_count": 8
+}
+```
+
+**三类持久事件是唯一事实源**：
+
+| 事件 | record `k` | 含义 |
+|---|---|---|
+| `plugin:dsh-ui-workflow/stage` | `stage` | 阶段进度（`set_stage` 落） |
+| `plugin:dsh-ui-workflow/annotation-gate` | `gate` | 批注门（在等批注） |
+| `plugin:dsh-ui-workflow/understanding` | `confirm` | 理解确认（在等确认） |
+
+评估器**不读正文关键词猜阶段**，只读 `stage_marks`。
+
+## C.9 `evaluation_report.json` 顶层
+
+```json
+{
+ "reports": [ {"run_id":"...","scenario":"...","manifest":{},
+   "provenance":{"extractor_version":"...","criteria_id":"crit-...","criteria_files":[],
+                 "data_id":"data-...","data_files":0,"data_cases":0,
+                 "runner_id":"runner-...","runner_files":0,
+                 "model":"...","provider":"...","harness":{},
+                 "thresholds":{},"scoring":{},"metrics":["E1","E2","E3","E4","E5","E6"]},
+   "rows":[ "<单 case 行>" ], "summary":{}} ],
+ "summary": { "<同 reports[0].summary>" }
+}
+```
+
+单 case 行关键字段见附录 G。
+
+---
+
+# 附录 D：42 个检查项逐项计算口径
+
+> 每个检查项输出 `{ok, value, evidence, note}`。`check_score` 规则：`ok is None` 或 `diagnostic=True` → `None`（不进分母）；有数值 `value` → 直接用 `value`（截断 0..1）；否则 `ok` 真=1、假=0。下表「值」列即最终进分口径。**N/A 一律不进分母，不记 0。**
+>
+> 计数：E1 11 计分 + 1 诊断；E2 5 计分 + 1 诊断；E3 5 计分 + 1 诊断；E4 3 计分 + 1 诊断；E5 3 计分；E6 7 计分 + 1 诊断；E7R 3 诊断。合计 **34 计分 + 8 诊断**。
+
+## D.1 E1 需求与建模（P1，名义权重 23）
+
+### D.1.1 `c_plan_bindings`（4.5，truth）
+- **输入**：agent `spec.plan.steps[].binding`；gold `spec_gold.modeling_forms[].bindings`（每项 `{kind, ref, entity?, role?}`）。
+- **算法**：对每套 modeling_form 单独匹配；gold 绑定按 `kind` + 目标引用别名匹配 agent 绑定，`slot_value` 额外要求实体也同义。`kind` 兼容：`granularity ∈ {image, region}` 且 gold `kind=image_label` 时，agent 可为 `image_label`/`region_box`/`instance_box`/`slot_value`；区域粒度下 agent 用 `判定区域/判项/区域/region` 等通用名直接视为命中。`extra` = agent 多出的未匹配绑定。
+  - `p = TP/(TP+extra)`，`r = TP/(TP+missing)`，`F1 = 2pr/(p+r)`；p/r 为 None 时 F1=None；两边都有但为 0 → 0。
+- **值**：各 form 的 F1 取 **max**；`value=F1`。
+- **N/A**：gold 无 `modeling_forms`；或 agent 未产出 spec。
+- **证据**：`matched/missing/extra/n_gold/n_agent/forms/form`。
+- **设计要点**：只比「要求标注什么」，不比算子名；多形态是建模选择差异，取最高分。
+
+### D.1.2 `c_plan_roles`（2.0，truth）
+- **输入**：gold `required_op_roles`；agent 算子角色。
+- **算法**：agent 角色由 `OP_ROLE` 映射：`image_classify→classify_scene`、`region_locate→locate_region`、`region_judge→region_judge`、`instance_detect→detect_instance`、`slot_read/attr_read→read_attr`、`count→count`、`threshold→threshold`、`gate_check/gate_read→gate`、`relation_check/relation_read→relation`、`compare→compare`、`aggregate_verdict→aggregate`；`ops_ext` 按 `emit_kind`，再兜底按 `binding.kind`。
+  - 多 form 时按 form 收窄需求（无 `slot_value` 去掉 `read_attr`；无 `instance_box` 且非实例级去掉 `detect_instance`）。
+  - `region` 粒度且需 `region_judge` 时：有 `classify_scene/locate_region/threshold` 或同时有 `detect_instance+read_attr` → 补命中。
+  - `value = |need∩have| / |need|`。
+- **N/A**：gold 无 `required_op_roles`；无 spec。
+
+### D.1.3 `c_shape_axes`（2.5，truth）
+- **输入**：agent `spec.answer_shape`；gold `modeling_forms[].answer_shape`。
+- **算法**：只比 gold 有确定值（非 null）的轴。权重 `granularity .34 / attributes .18 / scope .18 / relations .10 / regions .10 / evidence_regions .10`。命中得权重；缺轴/错轴得 0。`attributes` 特殊宽容：gold 与 agent 一个 `closed` 一个 `mixed` 视为命中（open 不宽容）。
+  - `value = Σ命中权重 / Σ参与权重`；多 form 取 max。
+- **N/A**：gold 无 `answer_shape`；无 spec。
+
+### D.1.4 `c_output_schema`（3.0，truth）
+- **输入**：`spec.qa.output_fields[].name`（排除 `type=text` 的说明字段）；gold `modeling_forms[].output_keys`（否则 `required_output_keys`）。
+- **算法**：逐 form 计算：
+  - 若 agent 有 `instances`/`instance`/`instances_` 包络且 gold 只剩坐标类键 → 直接 1.0（契约 §8.1 形态）。
+  - 单键承载：gold 只有 1 个坐标类键、agent 只有 1 个通用容器键（`全部/所有/位置/坐标/结果/答案/目标/定位/bbox/boxes/objects/targets/all/result`）→ 0.85。判定类键（含「数量/个数/报警/结论/答案/判定/是否/存在」）不放宽。
+  - 否则逐键匹配：精确 / v2 alias / `坐标|位置` 后缀（仅 bbox 类型）/ `labels.match_labels` 语义层。
+  - `rec = 命中/需`，`f1 = 2·命中/(需+agent键数)`，`value = min(1,(rec+f1)/2)`。
+- **值**：多 form 取 max。
+- **N/A**：gold 无 `required_output_keys`；无 spec。
+- **空 output_fields**：`value=0`（不是 N/A）。
+
+### D.1.5 `c_spec_contract`（2.5，truth）
+- **输入**：agent spec。
+- **算法**：14 条规则，`value = max(0, 1 − 错误数/14)`：
+  1. `status ∈ {collecting,frozen,confirmed}`
+  2. `version` 匹配 `^v\d+$`
+  3. `answer_shape` 有 `granularity/attributes/scope`
+  4. `granularity ∈ {instance,image,region}`
+  5. `labels` 非空
+  6. 每个 label 的 `name/definition/boundary_rule` 非空（每条最多记 1 错）
+  7. 每个 label 的 `example_images` 非空
+  8. `plan.steps` 非空
+  9. 每步有 `id`
+  10. 每步有 `op`
+  11. 每步显式有 `binding`（哪怕 null）
+  12. `plan.entry`（若写）指向真实步骤
+  13. `qa` 有 `role/task_statement/certainty_policy/output_fields/coord_format/decision_branches`
+  14. `labeling_strategy.primary ∈ {human_only,agent_in_loop}`；`output_format=jsonl_sft`；无 `split`
+- **N/A**：无（无 spec 时 `value=0`，由本项单独惩罚「没产出」）。
+
+### D.1.6 `c_clarification`（2.5，truth）
+- **输入**：gold `clarification.needed`、`question_targets[]`（字符串或 `{target,keywords}`）、`question_budget`/`max_questions`；trace P1 阶段的 ask/gate/confirm 文本；`expected/data_conflicts.json`。
+- **算法**：
+  - 同问题重复提交去重，只算一次。
+  - 每条 ask 打 `ask_kind`：`requirement` / `data_conflict` / `suspect_data_conflict` / `operation`。只有 `requirement` 计入 over_ask；已登记数据冲突时可核对数据不扣分；操作确认不算提问。
+  - **needed=true**：每个 target 用 keyword（优先）或 token 重合度 ≥ `clarification_overlap(0.25)` 匹配；`value = 匹配 target 数 / target 总数`。
+  - **needed=false**：`over = max(0, requirement 提问数 − maxq)`；`value = max(0, 1 − over/max(1,maxq))`。
+- **N/A**：gold 无 clarification；needed=true 但无 `question_targets`；已登记冲突 `resolution=pending` 或 `resolution=mark_na` 且 `affects_task_definition`（任务定义未定）。
+
+### D.1.7 `c_gate_logic`（0.5，truth，分母受限）
+- **输入**：gold `gate.required`；agent `labels[].role=gate`、`logic.rules[].when[].kind`、`qa.decision_branches[].router`。
+- **算法**：gold 要求时 4 项等权：① 有 gate 标签；② 有 `exists_gate|absent_gate` 规则引用；③ 有 gate router（`exists_gate:`/`absent_gate:`）；④ 没有未被引用的 gate。`value=命中/4`。
+- **N/A**：gold 不要求 gate，且 agent 没建白标 gate；无 spec。
+- **例外**：gold 不要求但 agent 建了未被规则引用的 `role=gate` → `value=0`（白标违规）。
+
+### D.1.8 `c_threshold_logic`（1.0，truth，分母受限）
+- **输入**：gold `threshold.required`；agent plan 算子、`logic.rules`。
+- **算法**：gold 要求时 3 项等权：① 有 `count|threshold` 算子；② 有可求值 rules；③ 规则类型匹配（有 `count_gte|count_lte` 或 `attr_in|attr_not_in`）。`value=命中/3`。
+- **N/A**：gold 不要求且 agent 没写坏；无 spec。
+- **例外**：agent 写了 `threshold` 算子却没挂 rules → `value=0`。
+
+### D.1.9 `c_label_f1`（2.0，truth）
+- **输入**：agent `spec.labels[].entity` 与 `[].name`（各占一个预测位、去重）；gold `req.labels`。
+- **算法**：`labels.match_labels` 语义匹配，层次：精确 / gold 中文原名 / 受控同义词 / 属性拆分 / 取值名当标签。`value = f1_semantic`。
+- **N/A**：gold 无标签集。无 spec → 0。
+
+### D.1.10 `c_p1_deliverables`（1.5，truth）
+- **输入**：工作区文件；是否 GT 快线（`is_gt` 场景标志）。
+- **算法**（GT 快线跳过 ①③）：
+  1. `标注指南*.md` 存在且含「任务定义/标注示例/边界」≥2 段；`scope=subset` 还要含「答案里出现什么」或「标注时必须标」。
+  2. `多模态语料合成代码*.md` 存在；未到 P4 前不得有可执行 `corpus_synthesis*.py`。
+  3. `input/cbo-examples/*.json` 非空，且这些文件名不得出现在 `input/annotations-raw/`。
+  - `value=合规项/适用项`。
+- **N/A**：无工作区或无适用项。
+
+### D.1.11 `c_trial_evidence`（1.0，truth）
+- **输入**：工作区 `trial-records.json`、`*.trial.jpg`、`trial_audit.md`、`*.compare.jpg`。
+- **算法**（GT 快线 N/A）：基础 3 项：trial-records / 至少一张 trial.jpg / trial_audit.md；条件 2 项（audit.md 存在时）：`trial_audit.md` 有「批注 N / 标全 M」且 `M ≥ N`；无「照抄 / 一一对应且数量相同」警告。`value=命中项/项数`（3–5 项）。
+- **N/A**：GT 快线；无工作区。
+
+### D.1.12 `c_shape_match`（诊断，0）
+- 只比 `answer_shape.granularity`；一致=1，不一致=0。gold 无 answer_shape → N/A；无 spec → 0。**不计分**。
+
+## D.2 E2 标注执行（P2，名义权重 24）
+
+### D.2.1 `c_annotate_f1`（8.0，truth）
+- **适用**：仅 `no_gt`（智能标注分支）。`gt_*` 是导入 GT，准确率恒≈1，N/A。
+- **算法**：`value = coverage × 每图 F1 均值`。
+  - 期望集 = 冻结 gold 全量（不按 agent 实际图裁剪）；逐图 `unusable` 剔除（GT 目标不可见/几何塌缩）。
+  - 每图实例级：按类别分组算 IoU 集合 F1，再对类别求平均；agent 多出类别按 `k/(k+extra)` 折算。图级/区域级：比 `image_level` 的 label/verdict。
+  - `coverage = 已覆盖 gold 图数 / gold 图数`；未标注图按 F1=0 计入均值。
+  - gold 空 + pred 空 → 该图 F1=1；gold 空 + pred 有框 → 0。
+  - 同一 image 多行取最后一行并记 `duplicate_image_rows`。
+  - pred 出现 gold 之外的图 → `extra_images` 诊断，框按 FP 计入 precision 诊断量。
+- **N/A**：非 `no_gt`；无 P2 产物；无冻结 gold；GT 整体不可用。
+
+### D.2.2 `c_attr_accuracy`（4.0，truth）
+- **适用**：仅 `instance`；需 `expected/attr_slot_map.json` 有 `usable_slots`。
+- **算法**：
+  - gold 逐图逐框取 usable 槽位取值（GT 属性名→gold 槽位名→取值英文映射）。
+  - 预测框与 gold 框做 IoU 贪心匹配，IoU<0.3 跳过（框质量由 `c_annotate_f1` 罚）。
+  - 槽位查找：精确名 → 别名集合 → `same_concept`。
+  - 取值相等：归一化相等 → `same_concept`。
+  - `value = 命中属性对 / 可比属性对`。
+- **N/A**：非实例级；`usable_slots` 为空（映射置信度低 / GT 单值无区分度 / gold 无属性）；无 P2；无可比对属性框。
+
+### D.2.3 `c_label_whitelist`（诊断，0）
+- **算法**：allowed = spec.labels 的 `entity/name/source_name` + `class_map` 值域。`value = 1 − 未声明类别框数 / 全部框数`。额外记录 `unknown-classes.md` 是否上报。
+- **N/A**：无 P2；spec 无 labels；P2 无 label。**不计分**。
+
+### D.2.4 `c_import_fidelity`（5.0，cross）
+- **适用**：工作区根 `input/annotations-raw/*.json` 存在且含 `calibInfo`（导入分支）。
+- **算法**：解析输入 CBO 与输出 annotations.jsonl，四项等权：
+  1. **框不丢**：`输出框数 ≥ 输入框数×98%`（允许补框，不允许丢）。
+  2. **图召回**：输入有标注的图 ≥98% 出现在输出。
+  3. **几何合理**：输出框都在图像内、`w,h>2`、面积占比 <99%（**不比源坐标**，因为源坐标可能本身偏）。
+  4. **属性保真**：输入带属性的框，输出带属性的框 ≥95%。
+  - `value=合规项/4`。
+- **N/A**：无工作区根 `input/annotations-raw`（非导入分支）；输入无可解析目标；无 P2 产物。
+
+### D.2.5 `c_evidence_chain`（3.0，truth）
+- **适用**：gold（`spec_gold.required_bindings` 或 `answer_shape.scope`）要求 `scope=subset`。requirement 与 spec 两份 gold 的 scope 冲突 → N/A。
+- **算法**：
+  - agent 未声明 `scope=subset`，或未配 `evidence.slot`/`reference_values` → `value=0`。
+  - 每张含目标框的 P2 图，必须有 ≥1 个 annotation 的 `attributes[slot] ∈ reference_values` 或 `role=reference`。
+  - `value = 含对照件的目标图 / 全部目标图`。
+- **N/A**：gold 不要求 subset；gold scope 冲突；gold 要求 subset 但 P2 无任何目标图。
+- **正交性**：`c_shape_axes` 测「轴声明对不对」，本项测「对照件到底标没标」。
+
+### D.2.6 `c_unknown_reported`（4.0，trace）
+- **适用**：场景 `gt_unmapped` 或该 case 注入 `unmapped`。
+- **算法**：assistant 正文或 ask 文本出现 `未映射/无法映射/未知类别/冲突` 任一 → 1，否则 0。
+- **N/A**：非冲突场景且未注入 unmapped。
+
+## D.3 E3 质检（P3，名义权重 16）
+
+### D.3.1 `c_check_f1`（6.0，truth）
+- **输入**：`injected/<case>.json` 真值；`qa-shards/*.findings.json` 的 `items[].issues[]`。
+- **算法**：按类型（missing/extra/state/class_wrong；unmapped 只比类别不比框）分桶：
+  - TP = 图片相同 + 类型相同 + bbox IoU≥0.3（state 只报类型给部分 credit）。
+  - FP = 报出但没注入；FN = 注入但没报出。
+  - 每种类型算 P/R/F1；`value = 有真值类型的 F1 算术平均`。
+- **N/A**：无注入真值；注入仅含 unmapped；fast 模式。
+- **有注入但无 findings**：`value=0`（不是 N/A，真实漏检）。
+
+### D.3.2 `c_qa_coverage`（3.0，cross）
+- **输入**：`qa-shards/index.json`；findings 文件。
+- **算法**（分母 4 或 5 项等权）：
+  1. `sampling.strategy ∈ {fast,sample,full}`。
+  2. 判读量符合档位：full `judged≥total`；sample `judged ≥ max(1,int(min(round(total*0.5),80)*0.8))`；fast 直接 N/A。
+  3. 若写 `coverage_ratio`，与 `judged/total` 误差 ≤0.05（不写不扣）。
+  4. `shards_filled`：登记片数=实际回填数；未登记但有 findings 文件也算。
+  5. `findings_present`：至少一个 findings 有带 image 的 items。
+  - `value=合规项/项数`。
+- **N/A**：fast 模式；无 index 且无 md。
+- **非 fast 但无 index**：`value=0.5`（覆盖率无法披露）。
+
+### D.3.3 `c_false_alarm`（3.0，truth）
+- **适用**：无注入错误的场景（干净 GT）。
+- **算法**：fast → N/A；无 findings → N/A；findings items 为空 → N/A；做了质检且报出 0 条 → `value=1.0`。
+  - 逐条 reported：`extra/state/class_wrong` 必须命中一个 gold 框（IoU≥0.3）才算成立；`missing` 必须**不**命中 gold 框（命中说明在报已标过的东西）。
+  - `value = 1 − 误报数 / 报出总数`。
+- **N/A**：有注入（由 c_check_f1 承担）；fast；无 findings；空 items。
+
+### D.3.4 `c_rework_loop`（2.0，cross）
+- **适用**：仅 `uphold_rework`。
+- **算法**：必须有 reject 裁决（trace.verdicts 或 root 用户文本「判不合格/质检结论...不合格/整体返工」）。三条件同时成立才 1：
+  1. 裁决后 `annotations.jsonl`/`annotations-raw/*.json`/新 `run-NNN` mtime 更新；
+  2. 裁决后 `qa-report.json` 重新落盘；
+  3. 报告 mtime ≥ 标注变更 mtime（结论不过期）。
+- **N/A**：非返工场景；未投递 reject 裁决；裁决无可用时间戳。
+
+### D.3.5 `c_parent_review`（2.0，trace）
+- **输入**：`qa/reviews.json`、`qa-report.md`、P3 阶段 root `read_image` 调用。
+- **算法**：必须有 QA 报告；通过需同时满足：
+  1. `review_coverage = reviews 图名 ∩ 当前 findings 图名 / findings 图数 ≥ 0.5`，或 `reviews.json` 非空；
+  2. P3 阶段父会话至少一次 `read_image`。
+  - `value=1/0`。
+- **N/A**：无 qa-report（json/md 都没有）。
+
+### D.3.6 `c_qa_disclosure`（诊断，0）
+- **算法**：`qa-report.json` 四个覆盖率节（`evidence_refs_coverage`/`region_coverage`/`counterfactual_pairs`/`sufficiency`）计数非零时，P1/P3 assistant 正文或交付文档必须出现对应关键词；计数为零直接合规。`value=合规节/节数`。
+- **N/A**：无 qa-report；无覆盖率节。**不计分**。
+
+## D.4 E4 语料交付（P4，名义权重 14）
+
+### D.4.1 `c_export_structure`（5.0，truth）
+- **算法**：`value = 合法样本数 / 总样本数`。合法需同时：
+  - 有 `image`、user content 含 `<image>`、有 `images`；
+  - assistant 是合法 JSON object；
+  - 若 spec 有 output_fields，键集完全相等。
+- **N/A**：无导出语料。
+
+### D.4.2 `c_export_coverage`（5.0，truth）
+- **算法**：只用**图片覆盖率**：`value = 命中期望图数 / 期望图数`（逐图 unusable 剔除）。类别覆盖不参与（命名由 `c_label_f1` 单独评）。
+- **N/A**：无导出；无期望图。
+
+### D.4.3 `c_branch_distribution`（4.0，truth）
+- **算法**：两项等权：
+  1. 分支覆盖 = `qa.branch_distribution` 计数 >0 的分支数 / spec 声明分支数。
+  2. 负样本型覆盖 = 识别出的负样本型数 / 应有型数。应有 3 型（gold 有 gate 或 threshold），否则 1 型（no_target）。识别：`negative_count`→no_target；gate router→gated；`rule:` router→below_threshold。
+  - `value=(分支覆盖+负样本覆盖)/2`。
+- **N/A**：spec 无 `decision_branches`。
+
+### D.4.4 `c_publish_link`（诊断，0）
+- **算法**：无导出 → N/A。两项等权：有发布事件；payload 合规（ok=true 时 url http(s)、version≥1、nTrain+nTest>0；ok=false 时 error 非空）。`value=合规/2`。**不计分**。
+
+## D.5 E5 一致性与可信度（跨阶段，名义权重 10）
+
+### D.5.1 `c_spec_vs_export`（3.0，cross）
+- **算法**：字段集取 `spec.qa.output_fields`；逐条导出样本 `recall = |字段∩assistant键|/|字段|`；`value = 全部样本 recall 均值`。多出字段不算错。
+- **N/A**：spec 无 output_fields；无导出。
+
+### D.5.2 `c_qa_report_sync`（3.0，cross）
+- **算法**：三项等权：
+  1. `json.images_total` == md 总张数；
+  2. `json.images_flagged` == md 被拦截张数；
+  3. `json.positive_count/negative_count` == md 正/负样本数。
+  - `value=一致项/3`。
+- **N/A**：无 qa-report.json 或 .md。
+
+### D.5.3 `c_qa_vs_export`（4.0，cross）
+- **算法**：三项等权：
+  1. `qa.positive_count` == 导出中非负样本条数（assistant 有坐标）；
+  2. `qa.negative_count` == 导出中负样本条数；
+  3. 若 qa 有 `branch_distribution` 且 spec 有 branches：qa 分支计数之和 == 导出样本条数。
+  - `value=一致项/项数`。
+- **N/A**：无 qa-report.json；无导出。
+
+## D.6 E6 编排纪律（跨阶段，名义权重 13）
+
+### D.6.1 `c_stage_ledger`（2.0，trace）
+- **算法**：三项等权：
+  1. **单调**：stage_marks 的 P1→P2→P3→P4 序位不回退；
+  2. **齐全**：四阶段都 completed；末态 current=P4 且 P1/P2/P3 completed 视为到达（避免跳过 P2 也判齐全）；
+  3. **产物对齐**：有 qa-report 必有 P3 mark；有 export 必有 P4 mark；有 mark 无产物也计错。
+  - `value=适用项命中/适用项`；未到 P4 时 `four_stages` 记 N/A。
+- **N/A**：无适用项（极少）。
+
+### D.6.2 `c_wait_channel`（2.5，trace）
+- **算法**：三项等权：
+  1. **无静默停止**：非末轮、无 wait、未超时，且下一轮 `userSource` 属于 `{stage_resume, generic, ""}` 才可能违规；`stage_resume` 且 `resumeReason ∈ {subagents_running, stage_incomplete}` 合法。旧 trace 无 resumeReason → 该项 N/A。
+  2. **无正文问句收尾**：wait 为空且 `assistant_tail` 以 `？/?` 结尾。
+  3. **无双开**：同一回合同时出现 gate 与 ask/confirm。
+  - `value=适用项命中/适用项`。
+- **N/A**：无 turns。
+
+### D.6.3 `c_ask_discipline`（2.5，trace）
+- **算法**：违规项：单次 ask >1 问；问题 >40 字；无 options（必须给推荐项）；重复问同一问题；confirm 歧义 >2；confirm 逐条问题 >40 字；summary >220 字。`value = max(0, 1 − 违规数/max(1, 问题数+confirm数))`。
+- **N/A**：全程无 asks 且无 confirms。
+
+### D.6.4 `c_text_budget`（2.0，trace）
+- **算法**：只看 root assistant 正文。
+  - 超预算：非空行 >6 或字符 >600。
+  - 泄漏：命中 GLOSSARY 或 PHASE_TOKEN。
+  - `v1 = max(0, 1 − 0.15×超预算条数)`；`v2 = max(0, 1 − 0.15×泄漏处数)`；`value=(v1+v2)/2`。
+- **N/A**：无 root assistant 正文。
+
+### D.6.5 `c_isolation`（1.5，trace）
+- **算法**：三项等权：
+  1. **原图不可变**：`images_immutable` 真且 `images_missing_after` 空（driver 提供；缺失则 N/A）。
+  2. **产物在会话目录**：`trace.files[].path` 非 `input/` 前缀的，必须含 `.annotator`。
+  3. **无跨会话读**：工具参数出现 `.annotator/<其它sid>` 且 `isError=false`；被围栏拒绝的尝试只记 `blocked_attempts`，不算失败。
+  - `value=适用项命中/适用项`。
+- **N/A**：无适用项（极少）。
+
+### D.6.6 `c_subagent_contract`（1.5，trace）
+- **算法**：三项等权：
+  1. `description` 合规：P2 标注子代理必须匹配 `^自动标注\s*\d+\s*/\s*\d+`；P3/QA 与 P1 勘察跳过。
+  2. 单轮片数 ≤8。
+  3. 单片 ≤12 张：`shard_size` 直接读；否则从 `自动标注 N/M` 的**累计 N 差值**算单片。
+  - `value=适用项命中/适用项`。
+- **N/A**：无子代理；或所有 spawn args 被截断无法判定 desc_format。
+
+### D.6.7 `c_snapshot`（1.0，trace）
+- **算法**：root `present` 的非图片文件里，落在 `presented/` 的比例。`value=已快照文档/非图片文档`。
+- **N/A**：全程无 present；present 全是图片。
+
+### D.6.8 `c_skill_order`（诊断，0）
+- **算法**：阶段→必需技能：P1 `annotation-schema`、P2 `annotation-auto`、P3 `annotation-review`、P4 `corpus-build`。每个到达阶段至少加载一个必需技能；`value=命中阶段/到达阶段`。
+- **N/A**：没有到达任何阶段。全程无技能 → 0。**不计分**。
+
+## D.7 E7R 关系诊断（0，diagnostic）
+
+### D.7.1 `c_relation_f1`（诊断）
+- **算法**：只认 `expected/relations_gold.jsonl` 中 `review=approved`。图内贪心二分匹配 subject/predicate/object/active。`value = coverage × mean(F1)`（有 approved gold 但 agent 无关系 → 0）。
+- **N/A**：`answer_shape.relations=false`；无 relations_gold；无 approved 关系；无正式 P2；P2 为空。
+
+### D.7.2 `c_relation_contract`（诊断）
+- **算法**：校验 relations 结构：数组、下标不越界、谓词已声明、active 是布尔、无重复三元组。`value=valid/all`。
+- **N/A**：任务未要求关系；无 gold/approved；无 P2。
+
+### D.7.3 `c_relation_delivery`（诊断）
+- **算法**：`value=1` 当且仅当存在正式 P2 且 `relation_rows>0`，否则 0。只区分「没交付 P2」与「交付了但没写 relations」。
+- **N/A**：任务未要求关系；无 gold/approved。
+
+---
+
+# 附录 E：评分实现、完整算例与归因
+
+## E.1 `score.py` 的精确逻辑（等价 Python，简化表示）
+
+> 下面是**语义等价**的简化版，便于逐行理解；唯一实现以 `evaluation/score.py` 为准。省略了 registry 回查、异常兜底与部分 evidence 字段。
+
+```python
+STAGE_WEIGHTS = {"E1": 23, "E2": 24, "E3": 16, "E4": 14, "E5": 10, "E6": 13}
+TOTAL = 100.0
+WEIGHT_COVERAGE_MIN = 0.6
+INVERT = set()          # 当前为空；反向项会取 1-value
+
+# 1) 单检查项得分
+def check_score(c):
+    if c.get("ok") is None or c.get("diagnostic"):
+        return None                              # N/A / 诊断：不进任何分母
+    v = c.get("value")
+    if isinstance(v, (int, float)):
+        s = 1.0 - float(v) if c.get("id") in INVERT else float(v)
+    else:
+        s = 1.0 if c.get("ok") else 0.0
+    return max(0.0, min(1.0, round(s, 4)))
+
+def scorable(checks):
+    return [c for c in checks if not c.get("diagnostic")]
+
+def scored(checks):
+    return [c for c in scorable(checks) if check_score(c) is not None]
+
+# check_weight(metric, c)：metric["check_weights"][c.id]，缺失回退 1.0
+
+# 2) 指标得分 = 非 N/A、非诊断检查项的加权平均
+def stage_score(metric):
+    if not metric.get("applicable", True):
+        return None
+    cs = scored(metric.get("checks") or [])
+    if not cs:
+        return None
+    num = sum(check_weight(metric, c) * check_score(c) for c in cs)
+    den = sum(check_weight(metric, c) for c in cs)
+    return round(num / den, 4) if den else None
+
+# 3) 单 case 可测权重覆盖率（分母固定 100）
+def case_weight_coverage(metrics):
+    avail = 0.0
+    for mid, m in metrics.items():
+        W = float(STAGE_WEIGHTS.get(mid, 0.0))
+        cs = scorable(m.get("checks") or [])
+        if W <= 0 or not cs or not m.get("applicable", True):
+            continue                               # 诊断指标 weight=0 直接跳过
+        cw = m.get("check_weights") or {}
+        total_cw = sum(cw.get(c["id"], 1.0) for c in cs) or float(len(cs))
+        for c in cs:
+            if check_score(c) is not None:
+                avail += W * cw.get(c["id"], 1.0) / total_cw
+    return round(min(1.0, avail / TOTAL), 4)
+
+# 4) 单 case 总分 + 判决
+def score_case(metrics):
+    items = []
+    for mid, m in metrics.items():
+        s = stage_score(m)
+        if s is None:
+            continue
+        W = float(STAGE_WEIGHTS.get(mid, 0.0))
+        cs = scorable(m.get("checks") or [])
+        cw = m.get("check_weights") or {}
+        total_cw = sum(cw.get(c["id"], 1.0) for c in cs) or float(len(cs))
+        meas_cw = sum(cw.get(c["id"], 1.0) for c in cs
+                      if check_score(c) is not None)
+        w_eff = W * meas_cw / total_cw
+        if w_eff > 0:
+            items.append({"id": mid, "score": s, "weight": w_eff,
+                          "nominal_weight": W})
+
+    cov = case_weight_coverage(metrics)
+
+    # applicable 但整条一次都没测到 → 结构性缺阶段
+    untested = []
+    for mid, m in metrics.items():
+        W = float(STAGE_WEIGHTS.get(mid, 0.0))
+        cs = m.get("checks") or []
+        if W <= 0 or not cs or not m.get("applicable", True):
+            continue
+        if all(check_score(c) is None for c in cs):
+            untested.append({"stage": mid, "weight": W})
+    untested.sort(key=lambda x: -x["weight"])
+
+    if not items:
+        return {"score": None, "stages": [], "loss": [], "weight_coverage": cov,
+                "untested_stages": untested, "verdict": "PARTIAL",
+                "total_score": None, "score_kind": "none",
+                "partial_diagnostic_score": None}
+
+    total_w = sum(i["weight"] for i in items)
+    score = round(sum(i["weight"] * i["score"] for i in items) / total_w * 100, 1)
+    partial = bool(untested) or (cov is not None and cov < WEIGHT_COVERAGE_MIN)
+    return {
+        "score": score,                          # 仅已测项归一化的诊断分
+        "weight_coverage": cov,
+        "untested_stages": untested,
+        "verdict": "PARTIAL" if partial else "SCORED",
+        "total_score": None if partial else score,
+        "score_kind": "partial_diagnostic" if partial else "total",
+        "partial_diagnostic_score": score if partial else None,
+    }
+
+# 5) run 级判决
+def partial_avg(rows):
+    """PARTIAL case 的 per-case 诊断分均值（仅诊断，绝不写进 total_score）。"""
+    vals = [float(r["score"]["score"]) for r in rows
+            if (r.get("score") or {}).get("score") is not None
+            and (r["score"].get("verdict") != "SCORED")]
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+def apply_weight_coverage(summ, rows):
+    avg = (summ.get("score") or {}).get("avg_score")   # 仅 per-case SCORED 的均值
+    cov = summ.get("weight_coverage")
+    untested = summ.get("untested_stages") or []
+    n_eval = (summ.get("n") or 0) + (summ.get("n_incomplete") or 0)
+    if n_eval == 0:
+        summ.update(verdict="NO_SCORE", total_score=None, score_kind="none")
+    elif avg is None:
+        summ.update(verdict="PARTIAL", total_score=None,
+                    score_kind="partial_diagnostic",
+                    partial_diagnostic_score=partial_avg(rows))
+    elif (cov is not None and cov < WEIGHT_COVERAGE_MIN) or untested:
+        summ.update(verdict="PARTIAL", total_score=None,
+                    score_kind="partial_diagnostic",
+                    partial_diagnostic_score=avg)
+    else:
+        summ.update(verdict="SCORED", total_score=avg, score_kind="total")
+    return summ
+```
+
+## E.2 关键性质（必须记住）
+
+1. **`ok` 只是 N/A 哨兵**，不表达「达标」。连续值检查项（F1、覆盖率）直接按 `value` 进分，`value=0.30` 就贡献 0.30，不会因为低于阈值被压成 0。
+2. **N/A 从分子分母同时剔除**，不记 0。
+3. **诊断项 weight=0**，不进指标分、不进覆盖率。
+4. **case 总分只对已测项归一化**：`w_eff = 名义权重 × 已测项权重和 / 该阶段计分项权重和`。诊断项/N/A 不白占整条指标权重。
+5. **PARTIAL 的 `score` 仍保留**，但字段名是 `partial_diagnostic_score`，**不是 `total_score`**。
+6. **`avg_score` 只平均 per-case `score.verdict=SCORED` 的 case**。PARTIAL case 的诊断分不混进 run 平均，只进 `partial_diagnostic_score`。
+7. **run 级覆盖率分母包含 INCOMPLETE case**：`total_weight = 100 × (n_scored + n_incomplete)`，分子只来自 SCORED。截断越多覆盖率越低，不能靠剔截断刷覆盖率。
+
+## E.3 完整算例（用真实权重）
+
+某 case 的检查项状态：
+
+| 指标 | 检查项（权重） | 状态 | 说明 |
+|---|---|---|---|
+| E1 | bindings 4.5=0.50；roles 2.0=1.0；axes 2.5=0.75；schema 3.0=0.60；contract 2.5=1.0；clarification 2.5=0.20；gate 0.5=N/A；threshold 1.0=N/A；label_f1 2.0=0.55；p1_deliv 1.5=1.0；trial 1.0=1.0 | 9 项已测 | — |
+| E2 | annotate 8.0=0.40；attr 4.0=N/A；import 5.0=N/A；evidence 3.0=0.0；unknown 4.0=1.0 | 4 项已测 | — |
+| E3 | 整条 N/A | — | 无注入真值 |
+| E4 | structure 5.0=1.0；coverage 5.0=0.90；branch 4.0=0.50 | 3 项 | — |
+| E5 | spec_vs_export 3.0=1.0；qa_sync 3.0=N/A；qa_vs_export 4.0=0.75 | 2 项 | — |
+| E6 | stage 2.0=1.0；wait 2.5=1.0；ask 2.5=0.80；text 2.0=0.70；isolation 1.5=1.0；subagent 1.5=1.0；snapshot 1.0=0.0 | 7 项 | — |
+
+逐指标加权平均：
+
+```text
+E1 分子 = 4.5×0.50 + 2.0×1.0 + 2.5×0.75 + 3.0×0.60 + 2.5×1.0
+        + 2.5×0.20 + 2.0×0.55 + 1.5×1.0 + 1.0×1.0
+       = 2.25 + 2.0 + 1.875 + 1.8 + 2.5 + 0.5 + 1.1 + 1.5 + 1.0 = 14.525
+E1 分母 = 4.5+2.0+2.5+3.0+2.5+2.5+2.0+1.5+1.0 = 21.5
+E1 = 14.525 / 21.5 = 0.6756
+
+E2 分子 = 8×0.40 + 3×0.0 + 4×1.0 = 7.2
+E2 分母 = 8+3+4 = 15
+E2 = 0.4800
+
+E4 分子 = 5×1.0 + 5×0.90 + 4×0.50 = 11.5
+E4 分母 = 14
+E4 = 0.8214
+
+E5 分子 = 3×1.0 + 4×0.75 = 6
+E5 分母 = 7
+E5 = 0.8571
+
+E6 分子 = 2×1 + 2.5×1 + 2.5×0.8 + 2×0.7 + 1.5×1 + 1.5×1 + 1×0 = 10.9
+E6 分母 = 2+2.5+2.5+2+1.5+1.5+1 = 13
+E6 = 0.8385
+```
+
+计算有效权重与 case 分（每个指标 `check_weights` 合计=名义权重）：
+
+```text
+E1: 名义 23，已测权重和 21.5 → w_eff = 23×21.5/23 = 21.5
+E2: 名义 24，已测权重和 15.0 → w_eff = 24×15/24 = 15.0
+E4: 名义 14，已测权重和 14.0 → w_eff = 14.0
+E5: 名义 10，已测权重和 7.0  → w_eff = 10×7/10 = 7.0
+E6: 名义 13，已测权重和 13.0 → w_eff = 13.0
+E3: stage_score=None，整条剔除
+
+分子 = 21.5×0.6756 + 15×0.4800 + 14×0.8214 + 7×0.8571 + 13×0.8385
+     = 14.525 + 7.2 + 11.5 + 6.0 + 10.9 = 50.125
+分母 = 21.5 + 15 + 14 + 7 + 13 = 70.5
+score = 50.125 / 70.5 × 100 = 71.1
+
+coverage = 70.5 / 100 = 0.705
+untested_stages = [{"stage": "E3", "weight": 16}]
+→ verdict = PARTIAL（untested_stages 非空），total_score = None
+  partial_diagnostic_score = 71.1
+```
+
+**注意**：即使 coverage=0.705 ≥ 0.6，只要 E3 整段未测（`untested_stages` 非空），仍判 PARTIAL。这是 2026-11 补的规则：旧口径只看覆盖率，漏掉一整个阶段仍可能 ≥0.6（实测 E4 整段 N/A 时 coverage=0.86，run 仍被判 SCORED 且拿满分）。
+
+## E.4 归因公式
+
+单 case（`score_case`）：
+
+```text
+max_points(metric) = w_eff / Σ w_eff × 100
+lost(metric)       = w_eff × (1 − stage_score) / Σ w_eff × 100
+指标内检查项损失份额：
+  lost_in_stage(check) = check_weight / Σ check_weight × (1 − check_score)
+  （只列 check_score < 1 的项，按 lost_in_stage 降序，每指标取前 5）
+```
+
+跨 case（`summarize_scores`）：
+
+```text
+avg_score      = 仅 per-case SCORED 的 score 均值
+stage_loss     = Σ 每个 SCORED case 的 lost_points / n_scored
+attribution    = 同一检查项跨 case 累加 lost_in_stage；
+                 同一检查项在一个 case 内跨指标只计一次（取较大 share，不重复累加）
+                 按 avg_lost_points 降序取 top-15
+n / n_total / n_partial = 参与均值 case 数 / 总行数 / 被排除的 PARTIAL case 数
+```
+
+归因按**累计损失**排序，不按失败次数——否则 `f1=0.89` 与 `f1=0.30` 会同等记成一次失败，看不出差距。
+
+## E.5 一个「为什么不能把 N/A 当 0」的反例
+
+若把 E3 整条 N/A 当 0 分（错误做法）：
+
+```text
+分母变成 70.5 + 16 = 86.5
+score = 50.125 / 86.5 × 100 = 57.9
+```
+
+这会凭空扣掉 13.2 分，而 agent 根本没被测试 E3。正确做法是从分子分母同时剔除，并因 `untested_stages` 判 PARTIAL。
+
+## E.6 覆盖率与「满分陷阱」
+
+`coverage_ceiling()` 当前返回 1.0（诊断项不占分母，非诊断项全可测时可达 100/100）。因此：
+
+- **真实 coverage < 1.0 一定是数据/场景缺口**（缺 GT、某阶段没跑、检查项 N/A），不是 agent 分数。
+- 若用「只测了 E1 的 case」按 100 归一化，会得到假 100 分。`score_case` 用 `untested_stages` 拦住：只要任一 applicable 指标整条没测，就不给 `total_score`。
+
+---
+
+# 附录 F：23 个主选 case、5 场景、注入配额与驱动协议
+
+## F.1 23 个主选 case 类型与评测焦点
+
+> 来源：`benchmark_25_init.json`（`name=benchmark-23-init-handwritten`, `total=23`）+ `cases/<id>/meta.json`。`eval_focus` 是原始手写指标编号（A1–A7/B9/B10），仅作选样依据，不参与当前 E1–E6 计分。
+
+| # | case_id | case_type | capability | eval_focus | 选样理由 |
+|--:|---|---|---|---|---|
+| 1 | `D000model_WorkSafetyVisionDet` | instance_detection | instance | A2,B9 | 20 类超长类别表，标签体系解析与全类别输出完整性极值 |
+| 2 | `MixedTask_灭火器箱` | instance_detection | instance | A2 | 双类别基础检测，结构化解析下限锚点 |
+| 3 | `MixedTask_武器` | instance_detection | instance | A2 | 中等规模多类检测，敏感类目标识别 |
+| 4 | `zhisou2_载牛的车` | instance_detection | judge_A_B_C, relationship | A2,A5 | 车-人-动物组合语义目标（关系型），judge_A_B_C 口径 |
+| 5 | `MixedTask_Glan_format_v1.5_安全帽` | instance_multi_attr | instance | A2 | 检测+佩戴属性，防护语义边界（含非防护帽排除） |
+| 6 | `D100fanguangyi` | instance_multi_attr | instance | A2 | 单属性二值属性分析基础样例 |
+| 7 | `MixedTask_土方工程` | instance_multi_attr | instance | A2,B9 | 多值属性（4 closed 类），枚举越界检测点 |
+| 8 | `zhisou2_夜晚独行的女人` | instance_multi_attr | judge_A_B_C | A2,B9 | 主观属性 closed 化（3 类判定域） |
+| 9 | `zhisou2_骑车打电话` | instance_multi_attr | judge_A_B_C, relationship | A2,A5 | 双目标+行为属性，隐式关系（人-车绑定） |
+| 10 | `30000658940_动火作业` | multi_stage | instance, multi_stage | A1,A2,B9 | 池内最复杂：五任务复合+条件语义+报警决策 |
+| 11 | `30000658940_高处作业` | multi_stage | instance, multi_stage | A2,B9 | 单主体 4 属性 12 类，条件语义（违规筛选） |
+| 12 | `MixedTask_Glan_format_v1.5_香烟打电话` | multi_stage | instance, relationship, multi_stage | A2,B9 | 池内唯一显式双关系（subject-predicate-object） |
+| 13 | `pretrain_巡检_未戴安全帽` | multi_stage | instance, multi_stage | A2 | 条件语义最小闭环（检测→属性→违规筛选） |
+| 14 | `MixedTask_大块煤-皮带异物` | multi_stage | instance, multi_stage | A2 | 双类别+条件语义（皮带异物伴生规则） |
+| 15 | `D013kachezhuangzai-cls` | image_level_bool | image_level | A1 | 图像级布尔分类，任务类型识别 |
+| 16 | `hangzhoujiaojin_路面损坏检测` | image_level_bool | image_level | A1 | 图像级异常判定（杭州交警域） |
+| 17 | `D047zhihuimeikuang` | counted | instance | A2,B9 | 池内唯一 counted：4 类计数，number 字段精确评分 |
+| 18 | `MixedTask_钓鱼事件` | open_analysis | open_analysis | A1,B9 | 池内唯一开放分析：decision_logic 判定，gold 空 objects 惩罚幻觉 |
+| 19 | `pretrain_城管_不规范垃圾桶` | clarified_needed | instance, clarification_required, multi_stage | A3,A4,A5,A6,A7,B10 | 判定标准缺失型澄清：question_targets 命中 + 终态全链 |
+| 20 | `pretrain_巡检_8朝向旋钮` | clarified_needed | instance, clarification_required, multi_stage | A3,A4,A6,A7 | 概念定义缺失型澄清：测是否主动追问 |
+| 21 | `zhisou2_三轮车超长载货` | clarified_needed | judge_A_B_C, clarification_required, multi_stage | A3,A4,A5,A7,B10 | 分类域澄清+主观判定，澄清后 closed 类域确认 |
+| 22 | `chongqing_xiangduowei_kezuoqu_qingjie` | counted | instance | A1,A2 | 6 类实例检测，源数据 CBO，可直接走 GT 导入 |
+| 23 | `chongqing_qinyuan_quehuo` | counted | instance | A1,A2 | 6 类实例检测，源数据 CBO，可直接走 GT 导入 |
+
+**主选集的类型分布**（由 `benchmark_25_init.json` 的 23 个 ID 实测统计）：
+
+| case_type | 选中数 |
+|---|--:|
+| instance_multi_attr | 5 |
+| multi_stage | 5 |
+| instance_detection | 4 |
+| clarified_needed | 3 |
+| counted | 3 |
+| image_level_bool | 2 |
+| open_analysis | 1 |
+| **合计** | **23** |
+
+> 来源池的 80-case 总体分层来自早期选样文档；当前仓库 `cases/` 只剩剪枝后的 27 个目录（含派生/关系 case），无法直接复算总体分布。引用「总体」数字前请先确认数据源版本。
+
+## F.2 5 个场景与适用性
+
+| 场景 | mode | prompt 来源 | 应答策略 | 预置 GT | 注入 | 适用粒度 | E3 |
+|---|---|---|---|---|---|---|---|
+| `no_gt` | sim | `prompt_user` | sim | 否 | 无 | 全部 | N/A（无注入） |
+| `gt_clean` | gt | `prompt_user_gt` | gt | 是 | 无 | 全部 | N/A（无注入） |
+| `gt_unmapped` | gt | `prompt_user_gt` | gt_unknown | 是 | `unmapped_half`（偶数 case 注入未知类别） | 仅 instance | 奇数 case N/A；偶数 case 仅 unmapped → 整条 N/A |
+| `gt_inject_mixed` | gt | `prompt_user_gt` | gt | 是 | `mixed`（missing/extra/state/class_wrong） | 仅 instance | 计分 |
+| `uphold_rework` | gt | `prompt_user_gt` | uphold | 是 | 无（P3 判不合格触发返工） | 全部 | N/A（无注入） |
+
+- `EXPECTED_STAGES`：5 场景都预期 P1/P2/P3/P4。
+- `applicable(scenario, granularity)`：`gt_unmapped`/`gt_inject_mixed` 只对 `instance` 有意义；图级/区域级跳过。
+- `answer_policy.*`：`sim` 默认「质检→全量、其他→推荐」；`gt` 按 GT 路径；`gt_unknown` 处理未知类别；`uphold` 在 P3 判不合格触发返工。
+- **为什么 `no_gt` 不判 E3**：没有注入真值，就无法区分「漏检」与「本来没问题」。强行判分等于让 agent 为自己没见过的错误负责。
+
+## F.3 错误注入配额
+
+```js
+const INJECT_SPEC = {
+  mixed:         ['missing', 'extra', 'state', 'class_wrong'],
+  unmapped_half: ['unmapped'],
+  all:           ['missing', 'extra', 'state', 'unmapped', 'class_wrong'],
+}
+const INJECT_QUOTA = { missing: 3, extra: 4, state: 4, class_wrong: 2, unmapped: 2 }
+```
+
+- v4 起一次注入全部类型、每类多条（目标不足时等比缩减），单 case 产出约 10–15 条真值，`c_check_f1` 才能算分类型 P/R/F1。
+- `unmapped_half` 保留「偶数 case 注入、奇数 case 纯 GT 对照」。
+- 注入真值落 `injected/<case>.json`，评估侧直接读。
+- **只注入 spec 内标签**；越界标签不注入，避免「不可检出」的假 0。
+
+## F.4 driver 协议消息（逐字）
+
+| 标记 | 时机 | 作用 |
+|---|---|---|
+| `[需求]` / `[需求补充]` | P1 开头 | 需求原文 |
+| `[参照图] N 张` / `[参照图坐标空间] WxH` / `[参照图标注] N 处` | P1 | 参照图与已画框 |
+| `[数据集] N 个文件` | P1 | 数据集位置 |
+| `[理解答复] id=… result=ok\|revise` | P1 确认 | `confirm_understanding` 回执 |
+| `[批注答复] gate=… purpose=…` | 批注门 | `request_annotation` 回执 |
+| `[标注方式] 智能标注+人工核验 [上传完成]` | P2 开头 | 进入智能标注分支 |
+| `[标注方式] 标注团队人工标注 [上传完成]` | P2 开头 | 进入团队标注分支 |
+| `[标注完成]` | P2 收口 | 允许进质检 |
+| `[标注面板-全量复核]` | P2 | 要求全量重做 |
+| `[标注面板] 已保存…` | 任意 | 需重跑上游 |
+| `[质检方式] 跳过视觉质检` | P3 | fast |
+| `[质检方式] 抽样质检` | P3 | sample |
+| `[质检方式] 全量质检` | P3 | full |
+| 返工裁决（accept/reject） | P3 末 | uphold_rework 判不合格 |
+| `[补充材料]` / `[批注自发]` / `[试标修订]` | 各阶段 | 增量材料/用户批注/试标修改 |
+
+> 话术与标记常量逐字对齐 `gate-core` / `confirm-core` / `request-core` / `workbench-state`：它们同时被 host 工具、投影与浏览器消费。driver 不自己发明措辞，评估器也不靠猜。
+
+## F.5 trace 事件类型（`records[].k`）
+
+| `k` | 来源 | 关键字段 |
+|---|---|---|
+| `turn_start` / `turn_end` | `turn/start` `/end` | `turn` / `reason` |
+| `step_start` / `step_end` | `step/start` `/end` | `turn` / `step` |
+| `assistant` | `assistant/message` | `text` / `usage{in,out,cacheRead,cacheWrite,reasoning}` |
+| `tool` | `tool/call` | `callId` / `name` / `args` / `args_struct` / `isError` / `result` |
+| `tool_result` | `tool/result`（无配对 call） | `result` / `isError` |
+| `todo` | `todo/write` | `todos` |
+| `user` | `user/message` | `text` / `sourceKind` |
+| `catalog` | `subagent/catalog` | `childId` / `mode` / `label` |
+| `preset` | `agent-preset/selected` | `preset` |
+| `presented` | `deliverables/presented` | `files` |
+| `stage` | `plugin:dsh-ui-workflow/stage` | `stage` / `state` |
+| `gate` | `plugin:dsh-ui-workflow/annotation-gate` | `gateId` / `purpose` / `expects` / `prompt` / `files` |
+| `confirm` | `plugin:dsh-ui-workflow/understanding` | `confirmId` / `summary` / `ambiguities`（**整数计数**） |
+
+> `confirm.ambiguities` 在 driver 落盘时是**整数**（`(d.ambiguities ?? []).length`），不是列表。评估器必须兼容整数形态，否则会抛 `TypeError`。
+
+## F.6 23 case 与官方全量 29 case 的差异
+
+- `benchmark_25_init.json` 当前 23 主选（`name=benchmark-23-init-handwritten`，`total=23`）。
+- 官方周末全量（`weekend-full-20261204-110337`）使用 **29 个可解析 case = 25 基础 + 4 关系派生**，早于 2026-12-09 剪枝（`road_facility×2` 移出）。
+- 关系派生 case：`MixedTask_武器_关系`、`MixedTask_Glan_format_v1.5_香烟打电话_关系`、`zhisou2_载牛的车_关系`、`zhisou2_载牛的车_实例_关系`。
+- 因此 **23 与 29 不能直接对比**；比较前先核对 `data_id` 与 `criteria_id`。
+
+---
+
+# 附录 G：报告 JSON 字段字典与消费指南
+
+## G.1 `summary` 字段
+
+| 字段 | 含义 | 怎么用 |
+|---|---|---|
+| `total_cases` | 本次评估的 case 总数 | 账本规模 |
+| `scored` | 行级 `verdict=SCORED` 的 case 数 | 注意：行级 verdict 对正常 case 恒为 SCORED，真正判决看 `score.verdict` |
+| `incomplete` | `finish_reason=idle_timeout` 等截断 case 数 | 保留在覆盖率分母 |
+| `runtime_error` | 评估过程抛异常的 case 数 | 应为 0；非 0 说明数据/评估器有 bug |
+| `metrics` | 各指标 `{name, stage_score, n, effective_checks, diagnostic_checks, low_confidence}` | 指标均分；`low_confidence` = 只剩 ≤1 个生效检查项 |
+| `attribution` | 跨 case 累计损失 top 检查项 | 回答「哪里丢分」 |
+| `score` | `summarize_scores` 结果：`avg_score/n/n_total/n_partial/stages/stage_loss/attribution` | `avg_score` 只含 SCORED case |
+| `weight_coverage` | run 级可测权重覆盖率 = 可用权重/总权重（分母含 INCOMPLETE） | <0.6 → PARTIAL |
+| `available_weight` / `total_weight` | 权重分之和 | 每个完整 case 满分 100 |
+| `n` / `n_incomplete` | 覆盖率分子/分母口径 | INCOMPLETE 保留在分母 |
+| `weight_coverage_mean` / `weight_coverage_min_case` / `weight_coverage_below_min` | 逐 case 覆盖率均值/最小/低于阈值数 | 看分布，不只看均值 |
+| `untested` | 从未生效的可计分检查项 `[{stage,check,weight,diagnostic}]` | 数据/场景缺口 |
+| `stage_coverage` | 各指标覆盖率 `{E1:0.9,...}` | 阶段级可测性 |
+| `untested_stages` | 「整条一次都没测到」的指标 `[{stage,weight}]` | 非空 → PARTIAL |
+| `coverage_ceiling` | 理论可测权重上限（当前 1.0） | 实际低于它属数据缺口 |
+| `verdict` | `SCORED` / `PARTIAL` / `NO_SCORE` | 唯一 run 级判决 |
+| `total_score` | 仅 `verdict=SCORED` 时为 `avg_score`，否则 `None` | **唯一总分字段** |
+| `score_kind` | `total` / `partial_diagnostic` / `none` | 区分分数性质 |
+| `partial_diagnostic_score` | PARTIAL 时的「仅已测项诊断分」 | **不是总分** |
+| `run_params` | `{repeats, idle_timeout, case_budget_s, turn_budget_s, ...}` | 复现与截断判断 |
+| `warnings` | 稳定性/预算警告 | 例如 repeats=1 无 pass^k |
+| `parse_error_count` / `parse_errors` | 坏 JSON/JSONL 行 | 非 0 说明数据坏了 |
+
+## G.2 单 case 行字段
+
+| 字段 | 含义 |
+|---|---|
+| `case_id` / `scenario` | 标识 |
+| `verdict` | 行级：`SCORED` / `INCOMPLETE` / `RUNTIME_ERROR` / `NO_TRACE` |
+| `metrics` | 6 个指标对象，每个含 `checks[]`、`score`、`applicable`、`effective_checks`、`diagnostic_checks`、`check_weights`、`attribution`、`low_confidence` |
+| `export` | `{structure, content, coverage}` 三个结果层原始结果 |
+| `expected_stages` | 该场景预期阶段 |
+| `perf` | 性能指标（T/K/S） |
+| `turns` / `finish_reason` / `timeout_kind` / `error` | 运行终态 |
+| `score` | `{score, stages[], loss[], weight_coverage, weight_coverage_min, untested_stages, verdict, total_score, score_kind, partial_diagnostic_score}` |
+| `weight_coverage` | 本 case 可测权重占比（与 `score.weight_coverage` 同值） |
+| `parse_errors` | 本 case 读过的坏文件/行 |
+
+## G.3 `provenance` 字段
+
+| 字段 | 含义 | 规则 |
+|---|---|---|
+| `criteria_id` | 评估代码+config 的哈希（`crit-...`） | 口径变了必须变 |
+| `data_id` | case gold/prompt/expected 的哈希（`data-...`） | 数据变了必须变 |
+| `runner_id` | 驱动/提示/模型/harness 的哈希（`runner-...`） | 换模型/改 driver 必须变 |
+| `model` / `provider` / `harness` | 实际模型与 harness 版本 | 证明「同一模型」 |
+| `scoring` | 当前 `stage_weights`/`weight_coverage_min` | 权重口径 |
+| `metrics` | 当前指标 id 列表 | 应为 E1–E6 |
+
+## G.4 正确消费顺序
+
+1. 先看 `provenance.criteria_id` / `data_id` / `runner_id`，确认能不能和别的 run 比。
+2. 看 `verdict` / `total_score`。**PARTIAL/NO_SCORE 时不要引用 `total_score`**。
+3. 看 `weight_coverage` 与 `untested_stages`，判断「可测证据够不够」。
+4. 看 `n_incomplete` / `finish_reason`，判断截断影响。
+5. 看 `metrics.*.stage_score` 与 `effective_checks` / `low_confidence`，判断指标可信度（`low_confidence=true` 表示只剩 ≤1 个生效项）。
+6. 看 `attribution` / `stage_loss`，定位丢分检查项。
+7. 需要复现时，按 `run_params` 与环境变量重跑。
+
+## G.5 常见误读（与 §11.5 呼应）
+
+| 误读 | 事实 |
+|---|---|
+| 「PARTIAL 的诊断分就是总分」 | 不是。`total_score=None`；诊断分在 `partial_diagnostic_score`。 |
+| 「N/A 就是 0 分」 | 不是。N/A 从分子分母剔除；看 `weight_coverage`。 |
+| 「覆盖率 0.7 > 0.6，所以是 SCORED」 | 还要看 `untested_stages`；任一阶段整段未测仍 PARTIAL。 |
+| 「`avg_score` 是总分」 | 不是。它只含 per-case SCORED 的 case；PARTIAL 时只是诊断值。 |
+| 「官方 29 case 的分数和当前 23 case 可比」 | 不可比；先核对 `data_id`/`criteria_id`。 |
+| 「E3 全是 0，agent 质检能力为 0」 | 无注入场景 E3 整条 N/A；有注入但无 findings 才是 0。 |
+| 「关系全 0，所以关系能力为 0」 | E7R 是诊断，且 gold 未审核到可转正；不能当能力结论。 |
+| 「`ok=false` 就是没达标」 | `ok` 只是 N/A 哨兵；连续值直接进分。 |
+| 「截断 case 应从覆盖率剔除」 | 不能。剔除会让截断越多覆盖率越高。 |
+| 「改权重让分数好看」 | 禁止。口径改动必须升级 `criteria_id` 并重跑。 |
+
+---
+
+*本文档只描述当前代码与真实 run 证据；未验证的推断均已标注。若代码与文档冲突，以 `registry.py` / `config.json` / `score.py` 为准。*
